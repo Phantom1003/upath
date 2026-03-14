@@ -1,3 +1,11 @@
-backup/
+build/
+
 cva6/
-slang/
+yosys/
+yosys-slang/
+
+.idea/
+.cache/
+
+__pycache__/
+*.log
