@@ -72,14 +72,6 @@ class CellInfo:
     conns: dict[str, SigSpec] = field(default_factory=dict)
 
 
-@dataclass
-class RawCellInfo:
-    name: str
-    cell_type: str
-    params: dict[str, str] = field(default_factory=dict)
-    conns: dict[str, str] = field(default_factory=dict)
-
-
 @dataclass(frozen=True)
 class SourceRef:
     kind: str
@@ -116,61 +108,37 @@ class RegInfo:
     width: int
 
 
-ONE_BIT_CELL_PORTS = {
-    "ARST",
-    "CLK",
-    "CLR",
-    "CE",
-    "C",
-    "E",
-    "EN",
-    "G",
-    "L",
-    "LOAD",
-    "R",
-    "RST",
-    "SET",
-    "SRST",
-}
-
-def skip_ws(text: str, pos: int) -> int:
-    while pos < len(text) and text[pos].isspace():
-        pos += 1
-    return pos
-
-
-def parse_token_at(text: str, pos: int) -> tuple[str, int]:
-    if text[pos] == "\\":
-        end = pos + 1
-        while end < len(text) and not text[end].isspace():
-            end += 1
-        return text[pos:end], end
-    end = pos
-    while end < len(text) and not text[end].isspace() and text[end] not in "{}":
-        end += 1
-    return text[pos:end], end
-
-
-def parse_range_at(text: str, pos: int) -> tuple[int, int, int]:
-    assert text[pos] == "["
-    end = text.index("]", pos)
-    body = text[pos + 1 : end]
-    next_pos = end + 1
+def parse_range_token(token: str) -> tuple[int, int]:
+    assert token.startswith("[") and token.endswith("]")
+    body = token[1:-1]
     if ":" in body:
         hi_text, lo_text = body.split(":", 1)
         hi = int(hi_text)
         lo = int(lo_text)
         if hi < lo:
             hi, lo = lo, hi
-        return lo, hi - lo + 1, next_pos
+        return lo, hi - lo + 1
     bit = int(body)
-    return bit, 1, next_pos
+    return bit, 1
 
 
-def parse_atom_at(text: str, pos: int, wire_widths: dict[str, int]) -> tuple[SigSpec, int]:
-    token, pos = parse_token_at(text, pos)
-    pos = skip_ws(text, pos)
-    if token[0].isdigit() and "'" in token:
+def get_wire_width(wires: dict[str, WireInfo], name: str) -> int:
+    info = wires.get(name)
+    if info is None:
+        raise ValueError(f"reference to undeclared wire: {name}")
+    return info.width
+
+
+def build_atom_sig(token: str, range_token: str | None, wires: dict[str, WireInfo]) -> SigSpec:
+    sig: SigSpec
+    if token in {"0", "1", "x", "z"}:
+        sig = SigSpec((ConstChunk(bits=token),))
+    elif token.isdigit():
+        value = int(token, 10)
+        width = max(1, value.bit_length())
+        bits = f"{value:0{width}b}"[::-1]
+        sig = SigSpec((ConstChunk(bits=bits),))
+    elif token[0].isdigit() and "'" in token:
         width_text, bit_text = token.split("'", 1)
         width = int(width_text)
         bits = bit_text.replace("_", "")
@@ -178,56 +146,79 @@ def parse_atom_at(text: str, pos: int, wire_widths: dict[str, int]) -> tuple[Sig
             bits = bits * width
         if len(bits) != width:
             raise ValueError(f"constant width mismatch: {token}")
-        return SigSpec((ConstChunk(bits=bits[::-1]),)), pos
+        sig = SigSpec((ConstChunk(bits=bits[::-1]),))
+    else:
+        sig = SigSpec((WireChunk(name=token, offset=0, width=get_wire_width(wires, token)),))
 
-    offset = 0
-    width = wire_widths.get(token, 1)
-    if pos < len(text) and text[pos] == "[":
-        offset, width, pos = parse_range_at(text, pos)
-    return SigSpec((WireChunk(name=token, offset=offset, width=width),)), pos
+    if range_token is None:
+        return sig
+
+    offset, width = parse_range_token(range_token)
+    if sig.is_const():
+        bits = sig.const_bits()
+        if offset + width > len(bits):
+            raise ValueError(f"constant slice out of range: {token} {range_token}")
+        return SigSpec((ConstChunk(bits=bits[offset : offset + width]),))
+
+    chunk = sig.chunks[0]
+    assert isinstance(chunk, WireChunk)
+    return SigSpec((WireChunk(name=chunk.name, offset=chunk.offset + offset, width=width),))
 
 
-def parse_concat_at(text: str, pos: int, wire_widths: dict[str, int]) -> tuple[SigSpec, int]:
-    assert text[pos] == "{"
+def parse_sigspec_from_tokens(
+    tokens: list[str],
+    pos: int,
+    wires: dict[str, WireInfo],
+) -> tuple[SigSpec, int]:
+    if pos >= len(tokens):
+        raise ValueError("empty signal spec")
+    token = tokens[pos]
     pos += 1
-    items: list[SigSpec] = []
-    while True:
-        pos = skip_ws(text, pos)
-        if pos >= len(text):
-            raise ValueError("unterminated concat")
-        if text[pos] == "}":
+    if token != "{":
+        range_token = None
+        if pos < len(tokens) and tokens[pos].startswith("["):
+            range_token = tokens[pos]
             pos += 1
-            break
-        if text[pos] == "{":
+        return build_atom_sig(token, range_token, wires), pos
+
+    items: list[SigSpec] = []
+    while pos < len(tokens):
+        token = tokens[pos]
+        pos += 1
+        if token == "{":
             raise ValueError("nested concat is not supported")
-        item, pos = parse_atom_at(text, pos, wire_widths)
-        items.append(item)
-    chunks: list[SigChunk] = []
-    for item in reversed(items):
-        chunks.extend(item.chunks)
-    return SigSpec(tuple(chunks)), pos
+        if token == "}":
+            chunks: list[SigChunk] = []
+            for item in reversed(items):
+                chunks.extend(item.chunks)
+            return SigSpec(tuple(chunks)), pos
+        range_token = None
+        if pos < len(tokens) and tokens[pos].startswith("["):
+            range_token = tokens[pos]
+            pos += 1
+        items.append(build_atom_sig(token, range_token, wires))
+
+    raise ValueError("unterminated concat")
 
 
-def parse_sigspec_at(text: str, pos: int, wire_widths: dict[str, int]) -> tuple[SigSpec, int]:
-    pos = skip_ws(text, pos)
-    if pos >= len(text):
-        raise ValueError("unexpected end of signal spec")
-    if text[pos] == "{":
-        return parse_concat_at(text, pos, wire_widths)
-    return parse_atom_at(text, pos, wire_widths)
+def parse_connect_line(text: str, wires: dict[str, WireInfo]) -> tuple[SigSpec, SigSpec]:
+    tokens = text.split()
+    lhs, pos = parse_sigspec_from_tokens(tokens, 0, wires)
+    rhs, pos = parse_sigspec_from_tokens(tokens, pos, wires)
+    if pos != len(tokens):
+        raise ValueError(f"unexpected trailing tokens in connect: {' '.join(tokens[pos:])}")
+    return lhs, rhs
 
 
-def parse_sigspec_text(text: str, wire_widths: dict[str, int]) -> SigSpec:
-    sig, pos = parse_sigspec_at(text, 0, wire_widths)
-    pos = skip_ws(text, pos)
-    if pos != len(text):
-        raise ValueError(f"unexpected trailing text in signal spec: {text[pos:]}")
-    return sig
-
-
-def split_sigspec_pair(text: str, wire_widths: dict[str, int]) -> tuple[str, str]:
-    _, pos = parse_sigspec_at(text, 0, wire_widths)
-    return text[:pos].strip(), text[pos:].strip()
+def parse_cell_connect_line(text: str, wires: dict[str, WireInfo]) -> tuple[str, SigSpec]:
+    tokens = text.split()
+    if not tokens:
+        raise ValueError("empty cell connect")
+    port_name = canonical_id(tokens[0])
+    sig, pos = parse_sigspec_from_tokens(tokens, 1, wires)
+    if pos != len(tokens):
+        raise ValueError(f"unexpected trailing tokens in cell connect: {' '.join(tokens[pos:])}")
+    return port_name, sig
 
 
 def parse_wire_decl(line: str) -> WireInfo:
@@ -259,164 +250,93 @@ def parse_wire_decl(line: str) -> WireInfo:
     return info
 
 
-def infer_unknown_whole_wire(sig: SigSpec, target_width: int, wire_widths: dict[str, int]) -> tuple[str, int] | None:
-    if sig.width == target_width:
-        return None
-    if len(sig.chunks) != 1:
-        return None
-    chunk = sig.chunks[0]
-    if not isinstance(chunk, WireChunk):
-        return None
-    if chunk.offset != 0 or chunk.width != 1:
-        return None
-    if chunk.name in wire_widths:
-        return None
-    return chunk.name, target_width
-
-
-def widen_unknown_whole_wire(sig: SigSpec, target_width: int, wire_widths: dict[str, int]) -> SigSpec:
-    guess = infer_unknown_whole_wire(sig, target_width, wire_widths)
-    if guess is None:
-        return sig
-    name, width = guess
-    wire_widths[name] = width
-    return SigSpec((WireChunk(name=name, offset=0, width=width),))
-
-
 def infer_cell_port_width(cell: CellInfo, port_name: str) -> int | None:
-    width = int(cell.params["WIDTH"]) if "WIDTH" in cell.params else None
-    s_width = int(cell.params["S_WIDTH"]) if "S_WIDTH" in cell.params else None
+    if port_name in {"CLK", "EN", "ARST", "ALOAD", "SRST"}:
+        return 1
+    
+    if port_name in {"D", "Q", "AD"}:
+        return int(cell.params["WIDTH"])
 
     if f"{port_name}_WIDTH" in cell.params:
         return int(cell.params[f"{port_name}_WIDTH"])
 
-    if cell.cell_type == "$pmux":
-        if port_name == "B" and width is not None and s_width is not None:
-            return width * s_width
-        if port_name == "S" and s_width is not None:
-            return s_width
-
-    if cell.cell_type == "$bmux":
-        if port_name == "B" and width is not None and s_width is not None:
-            return width * (1 << s_width)
-        if port_name == "S" and s_width is not None:
-            return s_width
-
-    if cell.cell_type == "$bwmux" and width is not None:
-        if port_name in {"A", "B", "Y", "S"}:
-            return width
-
-    if port_name in {"A", "B", "Y", "Q", "D"} and width is not None:
-        return width
-    if port_name == "S":
-        if s_width is not None:
-            return s_width
-        if cell.cell_type == "$mux":
+    if cell.cell_type == "$mux":
+        if port_name in {"A", "B", "Y"}:
+            return int(cell.params["WIDTH"])
+        if port_name == "S" :
             return 1
-    if port_name in ONE_BIT_CELL_PORTS:
-        return 1
-    return None
+
+    if cell.cell_type == "$pmux":
+        if port_name == "B":
+            return int(cell.params["WIDTH"]) * int(cell.params["S_WIDTH"])
+        if port_name in {"A", "Y"}:
+            return int(cell.params["WIDTH"])
+        if port_name == "S":
+            return int(cell.params["S_WIDTH"])
+
+    if cell.cell_type == "$bwmux":
+        if port_name in {"A", "B", "Y", "S"}:
+            return int(cell.params["WIDTH"])
+    
+    if cell.cell_type == "$memrd_v2":
+        if port_name == "DATA":
+            return int(cell.params["WIDTH"])
+        if port_name == "ADDR":
+            return int(cell.params["ABITS"])
+
+    raise ValueError(f"Unknown cell port {port_name} at {cell.cell_type}.")
 
 
-def ensure_sig_wires(sig: SigSpec, wires: dict[str, WireInfo]) -> None:
-    for chunk in sig.chunks:
-        if isinstance(chunk, WireChunk):
-            wires.setdefault(chunk.name, WireInfo(name=chunk.name, width=chunk.width))
+def is_signed_port(cell: CellInfo, port_name: str) -> bool:
+    signed = cell.params.get(f"{port_name}_SIGNED")
+    return signed == "1"
 
 
-def normalize_sig_width(
+def normalize_const_width(sig: SigSpec, expected_width: int, signed: bool) -> SigSpec:
+    bits = sig.const_bits()
+    if len(bits) == expected_width:
+        return sig
+    if len(bits) > expected_width:
+        return SigSpec((ConstChunk(bits=bits[:expected_width]),))
+    fill = bits[-1] if signed and bits and bits[-1] in {"0", "1"} else "0"
+    return SigSpec((ConstChunk(bits=bits + fill * (expected_width - len(bits))),))
+
+
+def normalize_cell_port_sig(
+    cell: CellInfo,
+    port_name: str,
     sig: SigSpec,
-    expected_width: int | None,
-    wire_widths: dict[str, int],
-    context: str,
 ) -> SigSpec:
-    if expected_width is None or sig.width == expected_width:
-        return sig
-    widened = widen_unknown_whole_wire(sig, expected_width, wire_widths)
-    if widened.width != expected_width:
-        raise ValueError(f"{context}: width mismatch, expected {expected_width}, got {sig.width}")
-    return widened
-
-
-def resolve_raw_netlist(
-    wires: dict[str, WireInfo],
-    raw_cells: dict[str, RawCellInfo],
-    raw_connects: list[tuple[str, str]],
-) -> tuple[dict[str, WireInfo], dict[str, CellInfo], list[tuple[SigSpec, SigSpec]]]:
-    wire_widths = {name: info.width for name, info in wires.items()}
-    cells: dict[str, CellInfo] = {}
-    connects: list[tuple[SigSpec, SigSpec]] = []
-    sig_cache: dict[str, SigSpec] = {}
-
-    def parse_cached(text: str) -> SigSpec:
-        cached = sig_cache.get(text)
-        if cached is not None:
-            return cached
-        sig = parse_sigspec_text(text, wire_widths)
-        if all(
-            isinstance(chunk, ConstChunk) or chunk.name in wire_widths
-            for chunk in sig.chunks
-        ):
-            sig_cache[text] = sig
+    expected_width = infer_cell_port_width(cell, port_name)
+    if sig.width == expected_width:
         return sig
 
-    total_cells = len(raw_cells)
-    for index, raw_cell in enumerate(raw_cells.values(), 1):
-        cell = CellInfo(name=raw_cell.name, cell_type=raw_cell.cell_type, params=dict(raw_cell.params))
-        for port_name, rhs_text in raw_cell.conns.items():
-            sig = parse_cached(rhs_text)
-            sig = normalize_sig_width(
-                sig,
-                infer_cell_port_width(cell, port_name),
-                wire_widths,
-                f"{cell.name}.{port_name}",
-            )
-            ensure_sig_wires(sig, wires)
-            cell.conns[port_name] = sig
-        cells[cell.name] = cell
-        if index % PARSE_PROGRESS_LINES == 0:
-            logger.log(
-                f"resolve: parsed {index}/{total_cells} cells, {len(connects)}/{len(raw_connects)} connects, "
-                f"sig_cache={len(sig_cache)}"
-            )
+    normalized = normalize_const_width(sig, expected_width, signed=is_signed_port(cell, port_name))
+    if normalized.width == expected_width:
+        return normalized
+    raise ValueError(f"{cell.name}.{port_name}: width mismatch, expected {expected_width}, got {sig.width}")
 
-    total_connects = len(raw_connects)
-    for index, (lhs_text, rhs_text) in enumerate(raw_connects, 1):
-        lhs = parse_cached(lhs_text)
-        rhs = parse_cached(rhs_text)
-        if lhs.width != rhs.width:
-            lhs = widen_unknown_whole_wire(lhs, rhs.width, wire_widths)
-            rhs = widen_unknown_whole_wire(rhs, lhs.width, wire_widths)
-        ensure_sig_wires(lhs, wires)
-        ensure_sig_wires(rhs, wires)
-        connects.append((lhs, rhs))
-        if index % PARSE_PROGRESS_LINES == 0:
-            logger.log(
-                f"resolve: parsed {len(cells)}/{total_cells} cells, {index}/{total_connects} connects, "
-                f"sig_cache={len(sig_cache)}"
-            )
-
-    return wires, cells, connects
+def is_undeclared_wire_error(exc: ValueError) -> bool:
+    return "reference to undeclared wire:" in str(exc)
 
 
 def parse_rtlil_dump(
     path: Path,
 ) -> tuple[dict[str, WireInfo], dict[str, CellInfo], list[tuple[SigSpec, SigSpec]]]:
     wires: dict[str, WireInfo] = {}
-    wire_widths: dict[str, int] = {}
-    raw_cells: dict[str, RawCellInfo] = {}
-    raw_connects: list[tuple[str, str]] = []
-    current_cell: RawCellInfo | None = None
+    cells: dict[str, CellInfo] = {}
+    connects: list[tuple[SigSpec, SigSpec]] = []
+    current_cell: CellInfo | None = None
 
     with path.open() as fh:
-        for line_count, raw_line in enumerate(fh, 1):
+        for _, raw_line in enumerate(fh, 1):
             line = raw_line.strip()
             if not line or line.startswith("attribute "):
                 continue
 
             if current_cell is not None:
                 if line == "end":
-                    raw_cells[current_cell.name] = current_cell
+                    cells[current_cell.name] = current_cell
                     current_cell = None
                     continue
                 if line.startswith("parameter "):
@@ -424,32 +344,38 @@ def parse_rtlil_dump(
                     current_cell.params[canonical_id(key)] = value
                     continue
                 if line.startswith("connect "):
-                    _, port, rhs_text = line.split(None, 2)
-                    port_name = canonical_id(port)
-                    current_cell.conns[port_name] = rhs_text.strip()
+                    port_name, sig = parse_cell_connect_line(line[len("connect ") :], wires)
+                    # current_cell.conns[port_name] = normalize_cell_port_sig(current_cell, port_name, sig)
+                    current_cell.conns[port_name] = sig
                     continue
                 continue
 
             if line.startswith("wire "):
                 info = parse_wire_decl(line)
                 wires[info.name] = info
-                wire_widths[info.name] = info.width
                 continue
 
             if line.startswith("cell "):
                 _, cell_type, name = line.split(None, 2)
-                current_cell = RawCellInfo(name=name, cell_type=cell_type)
+                current_cell = CellInfo(name=name, cell_type=cell_type)
                 continue
 
             if line.startswith("connect "):
                 rest = line[len("connect ") :]
-                lhs_text, rhs_text = split_sigspec_pair(rest, wire_widths)
-                raw_connects.append((lhs_text, rhs_text))
+                try:
+                    lhs, rhs = parse_connect_line(rest, wires)
+                except ValueError as exc:
+                    if is_undeclared_wire_error(exc):
+                        continue
+                    raise exc
+                # if lhs.width != rhs.width:
+                #     raise ValueError(f"Unbalenced connect {line}.")
+                connects.append((lhs, rhs))
 
-    if current_cell is not None:
-        raw_cells[current_cell.name] = current_cell
+    # if current_cell is not None:
+    #     cells[current_cell.name] = current_cell
 
-    return resolve_raw_netlist(wires, raw_cells, raw_connects)
+    return wires, cells, connects
 
 
 def iter_aligned_pairs(lhs: SigSpec, rhs: SigSpec) -> Iterable[tuple[WireChunk, SourceRef]]:

@@ -210,10 +210,10 @@ def read_manifest(path: Path) -> dict[str, str]:
 
 
 def analyze_input_cone(path: Path, target_reg: str | None = None) -> str:
-    logger.log(f"{path.name}: parsing RTLIL")
     wires, cells, connects = parse_rtlil_dump(path)
+    logger.log(f"RTLIL: load wires={len(wires)}, cells={len(cells)}, connects={len(connects)}")
     connects = optimize_same_name_connects(connects)
-    logger.log(f"{path.name}: parsed wires={len(wires)}, cells={len(cells)}, connects={len(connects)}")
+
     drivers, boundaries, regs = build_graph(wires, cells, connects)
     logger.log(f"{path.name}: built graph drivers={len(drivers)}, regs={len(regs)}")
     extractor = ConeExtractor(wires, cells, drivers, boundaries)
