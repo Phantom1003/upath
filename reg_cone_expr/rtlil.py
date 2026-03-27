@@ -210,7 +210,12 @@ def parse_connect_line(text: str, wires: dict[str, WireInfo]) -> tuple[SigSpec, 
     return lhs, rhs
 
 
-def parse_cell_connect_line(text: str, wires: dict[str, WireInfo]) -> tuple[str, SigSpec]:
+def parse_cell_connect_line(
+    text: str,
+    wires: dict[str, WireInfo],
+    expected_width: int | None = None,
+    signed: bool = False,
+) -> tuple[str, SigSpec]:
     tokens = text.split()
     if not tokens:
         raise ValueError("empty cell connect")
@@ -218,6 +223,8 @@ def parse_cell_connect_line(text: str, wires: dict[str, WireInfo]) -> tuple[str,
     sig, pos = parse_sigspec_from_tokens(tokens, 1, wires)
     if pos != len(tokens):
         raise ValueError(f"unexpected trailing tokens in cell connect: {' '.join(tokens[pos:])}")
+    if sig.is_const() and expected_width is not None and sig.width != expected_width:
+        sig = normalize_const_width(sig, expected_width, signed=signed)
     return port_name, sig
 
 
@@ -253,8 +260,8 @@ def parse_wire_decl(line: str) -> WireInfo:
 def infer_cell_port_width(cell: CellInfo, port_name: str) -> int | None:
     if port_name in {"CLK", "EN", "ARST", "ALOAD", "SRST"}:
         return 1
-    
-    if port_name in {"D", "Q", "AD"}:
+
+    if port_name in {"D", "Q", "AD"} and "WIDTH" in cell.params:
         return int(cell.params["WIDTH"])
 
     if f"{port_name}_WIDTH" in cell.params:
@@ -277,14 +284,26 @@ def infer_cell_port_width(cell: CellInfo, port_name: str) -> int | None:
     if cell.cell_type == "$bwmux":
         if port_name in {"A", "B", "Y", "S"}:
             return int(cell.params["WIDTH"])
-    
+
     if cell.cell_type == "$memrd_v2":
         if port_name == "DATA":
             return int(cell.params["WIDTH"])
         if port_name == "ADDR":
             return int(cell.params["ABITS"])
 
-    raise ValueError(f"Unknown cell port {port_name} at {cell.cell_type}.")
+    if port_name == "Y":
+        if "WIDTH" in cell.params:
+            return int(cell.params["WIDTH"])
+        if "Y_WIDTH" in cell.params:
+            return int(cell.params["Y_WIDTH"])
+        return None
+
+    if port_name in {"A", "B"}:
+        if "WIDTH" in cell.params:
+            return int(cell.params["WIDTH"])
+        return None
+
+    return None
 
 
 def is_signed_port(cell: CellInfo, port_name: str) -> bool:
@@ -301,20 +320,6 @@ def normalize_const_width(sig: SigSpec, expected_width: int, signed: bool) -> Si
     fill = bits[-1] if signed and bits and bits[-1] in {"0", "1"} else "0"
     return SigSpec((ConstChunk(bits=bits + fill * (expected_width - len(bits))),))
 
-
-def normalize_cell_port_sig(
-    cell: CellInfo,
-    port_name: str,
-    sig: SigSpec,
-) -> SigSpec:
-    expected_width = infer_cell_port_width(cell, port_name)
-    if sig.width == expected_width:
-        return sig
-
-    normalized = normalize_const_width(sig, expected_width, signed=is_signed_port(cell, port_name))
-    if normalized.width == expected_width:
-        return normalized
-    raise ValueError(f"{cell.name}.{port_name}: width mismatch, expected {expected_width}, got {sig.width}")
 
 def is_undeclared_wire_error(exc: ValueError) -> bool:
     return "reference to undeclared wire:" in str(exc)
@@ -344,8 +349,15 @@ def parse_rtlil_dump(
                     current_cell.params[canonical_id(key)] = value
                     continue
                 if line.startswith("connect "):
-                    port_name, sig = parse_cell_connect_line(line[len("connect ") :], wires)
-                    # current_cell.conns[port_name] = normalize_cell_port_sig(current_cell, port_name, sig)
+                    port_name = canonical_id(line.split()[1])
+                    expected_width = infer_cell_port_width(current_cell, port_name)
+                    signed = is_signed_port(current_cell, port_name)
+                    port_name, sig = parse_cell_connect_line(
+                        line[len("connect "):],
+                        wires,
+                        expected_width=expected_width,
+                        signed=signed,
+                    )
                     current_cell.conns[port_name] = sig
                     continue
                 continue
@@ -368,8 +380,11 @@ def parse_rtlil_dump(
                     if is_undeclared_wire_error(exc):
                         continue
                     raise exc
-                # if lhs.width != rhs.width:
-                #     raise ValueError(f"Unbalenced connect {line}.")
+                if lhs.width != rhs.width:
+                    if rhs.is_const():
+                        rhs = normalize_const_width(rhs, lhs.width, signed=False)
+                    else:
+                        raise ValueError(f"Unbalenced connect {line}.")
                 connects.append((lhs, rhs))
 
     # if current_cell is not None:
