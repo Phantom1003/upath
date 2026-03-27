@@ -8,7 +8,6 @@ from typing import Iterable
 from .cone import ConeExtractor, build_graph
 from .config import BINARY_OPS, SHARED_EXPR_COMPLEXITY_LIMIT, SHARED_EXPR_OVERRIDE_LIMIT, UNARY_OPS
 from .dag import Const, Expr, Mux, Op, OverrideCase, Var, complexity, const_zero, format_const, format_slice_name
-from .net_opt import optimize_same_name_connects
 from .opt import concat_expr, simplify_expr, slice_expr
 from .rtlil import ConstChunk, RegInfo, SigSpec, WireChunk, WireInfo, canonical_id, parse_rtlil_dump
 from .logger import logger
@@ -212,7 +211,6 @@ def read_manifest(path: Path) -> dict[str, str]:
 def analyze_input_cone(path: Path, target_reg: str | None = None) -> str:
     wires, cells, connects = parse_rtlil_dump(path)
     logger.log(f"RTLIL: load wires={len(wires)}, cells={len(cells)}, connects={len(connects)}")
-    connects = optimize_same_name_connects(connects)
 
     drivers, boundaries, regs = build_graph(wires, cells, connects)
     logger.log(f"{path.name}: built graph drivers={len(drivers)}, regs={len(regs)}")
