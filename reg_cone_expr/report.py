@@ -1,33 +1,14 @@
 from __future__ import annotations
 
 import csv
-from collections import Counter
 from pathlib import Path
-from typing import Iterable
 
 from .cone import ConeExtractor, build_graph
-from .config import BINARY_OPS, SHARED_EXPR_COMPLEXITY_LIMIT, SHARED_EXPR_OVERRIDE_LIMIT, UNARY_OPS
-from .dag import Const, Expr, Mux, Op, OverrideCase, Var, complexity, const_zero, format_const, format_slice_name
+from .config import cell_expr_operator
+from .dag import Const, Expr, Mux, Op, OverrideCase, Var, const_zero, format_const, format_slice_name
 from .opt import concat_expr, simplify_expr, slice_expr
-from .rtlil import ConstChunk, RegInfo, SigSpec, WireChunk, WireInfo, canonical_id, parse_rtlil_dump
+from .rtlil import ConstChunk, RegInfo, SigSpec, WireInfo, canonical_id, parse_rtlil_dump
 from .logger import logger
-
-
-def collect_vars(expr: Expr, found: set[str] | None = None) -> set[str]:
-    if found is None:
-        found = set()
-    if isinstance(expr, Var):
-        found.add(expr.name)
-        return found
-    if isinstance(expr, Mux):
-        collect_vars(expr.cond, found)
-        collect_vars(expr.tval, found)
-        collect_vars(expr.fval, found)
-        return found
-    if isinstance(expr, Op):
-        for arg in expr.args:
-            collect_vars(arg, found)
-    return found
 
 
 def collect_invalid_internal_vars(expr: Expr, found: set[str] | None = None) -> set[str]:
@@ -59,17 +40,6 @@ def flatten_priority(expr: Expr) -> tuple[Expr, list[OverrideCase]]:
     return expr, []
 
 
-def walk_expr(expr: Expr) -> Iterable[Expr]:
-    yield expr
-    if isinstance(expr, Mux):
-        yield from walk_expr(expr.cond)
-        yield from walk_expr(expr.tval)
-        yield from walk_expr(expr.fval)
-    elif isinstance(expr, Op):
-        for arg in expr.args:
-            yield from walk_expr(arg)
-
-
 def render_expr(
     expr: Expr,
     shared_names: dict[Expr, str],
@@ -77,7 +47,7 @@ def render_expr(
     simplify_cache: dict[Expr, Expr] | None = None,
 ) -> str:
     expr = simplify_expr(expr, simplify_cache)
-    if expr in shared_names and expr is not skip_expr:
+    if expr in shared_names and expr != skip_expr:
         return shared_names[expr]
     if isinstance(expr, Var):
         return canonical_id(expr.name)
@@ -111,16 +81,17 @@ def render_expr(
             for idx in range(sel.width)
         ]
         return f"pmux(default={render_expr(base, shared_names, simplify_cache=simplify_cache)}; " + "; ".join(cases) + ")"
-    if expr.op in UNARY_OPS:
-        token = UNARY_OPS[expr.op]
+    operator = cell_expr_operator(expr.op)
+    if operator is not None and operator[0] == 1:
+        token = operator[1]
         inner = render_expr(expr.args[0], shared_names, simplify_cache=simplify_cache)
         if token == "bool":
             return f"bool({inner})"
         return f"({token}{inner})"
-    if expr.op in BINARY_OPS:
+    if operator is not None and operator[0] == 2:
         lhs = render_expr(expr.args[0], shared_names, simplify_cache=simplify_cache)
         rhs = render_expr(expr.args[1], shared_names, simplify_cache=simplify_cache)
-        return f"({lhs} {BINARY_OPS[expr.op]} {rhs})"
+        return f"({lhs} {operator[1]} {rhs})"
     op_name = expr.op[1:] if expr.op.startswith("$") else expr.op
     args = ", ".join(render_expr(arg, shared_names, simplify_cache=simplify_cache) for arg in expr.args)
     return f"{op_name}({args})"
@@ -130,19 +101,6 @@ def render_value(expr: Expr, self_expr: Expr, shared_names: dict[Expr, str]) -> 
     if expr == self_expr:
         return "hold"
     return render_expr(expr, shared_names, simplify_cache={})
-
-
-def find_shared_exprs(default: Expr, overrides: list[OverrideCase]) -> list[Expr]:
-    counts: Counter[Expr] = Counter()
-    for expr in [default, *(ov.cond for ov in overrides), *(ov.value for ov in overrides)]:
-        counts.update(walk_expr(expr))
-    candidates = [
-        expr
-        for expr, count in counts.items()
-        if count > 1 and not isinstance(expr, (Var, Const)) and complexity(expr) >= 5
-    ]
-    candidates.sort(key=lambda expr: (complexity(expr), render_expr(expr, {})))
-    return candidates[:8]
 
 
 def boundary_expr_from_sigspec(sig: SigSpec, wires: dict[str, WireInfo]) -> Expr:
@@ -162,24 +120,13 @@ def format_reg_report(reg: RegInfo, expr: Expr, self_expr: Expr, boundary_vars: 
     default, overrides = flatten_priority(expr)
     default = simplify_expr(default)
     overrides = [OverrideCase(simplify_expr(override.cond), simplify_expr(override.value)) for override in overrides]
-    expr_score = complexity(expr)
-    shared_exprs: list[Expr] = []
-    if expr_score <= SHARED_EXPR_COMPLEXITY_LIMIT and len(overrides) <= SHARED_EXPR_OVERRIDE_LIMIT:
-        shared_exprs = find_shared_exprs(default, overrides)
-    shared_names = {shared_expr: f"t{idx + 1}" for idx, shared_expr in enumerate(shared_exprs)}
+    shared_names: dict[Expr, str] = {}
 
     lines = [f"{canonical_id(reg.name)} @width: {reg.width}", "boundary:"]
     if boundary_vars:
         lines.extend(f"  {canonical_id(name)}" for name in boundary_vars)
     else:
         lines.append("  <none>")
-
-    if shared_exprs:
-        lines.append("shared:")
-        for shared_expr in shared_exprs:
-            lines.append(
-                f"  {shared_names[shared_expr]} = {render_expr(shared_expr, shared_names, skip_expr=shared_expr, simplify_cache={})}"
-            )
 
     lines.append("default:")
     lines.append(f"  {render_value(default, self_expr, shared_names)}")

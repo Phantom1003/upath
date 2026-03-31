@@ -4,7 +4,7 @@ import time
 from bisect import bisect_right
 from collections import defaultdict
 
-from .config import BINARY_OPS, COMMON_OUTPUT_PORTS, PROGRESS_INTERVAL_SEC, UNARY_OPS
+from .config import cell_expr_operator, cell_output_ports, cell_state_ports
 from .dag import Const, Expr, Op, Var, const_zero, format_slice_name
 from .opt import binary_expr, concat_expr, mux_expr, slice_expr, unary_expr
 from .rtlil import (
@@ -19,31 +19,25 @@ from .rtlil import (
     WireInfo,
     iter_aligned_pairs,
     iter_dest_port_pairs,
-    looks_like_state_cell,
+    is_state_cell,
     logger,
 )
 
 
-def infer_reg_name(cell: CellInfo) -> str:
-    q_sig = cell.conns["Q"]
+def infer_reg_name(cell: CellInfo, q_port: str) -> str:
+    if cell.name.startswith("$driver$"):
+        return cell.name[len("$driver$"):]
+
+    q_sig = cell.conns[q_port]
     if len(q_sig.chunks) == 1 and isinstance(q_sig.chunks[0], WireChunk):
         q = q_sig.chunks[0]
         return q.name
-    if cell.name.startswith("$driver$"):
-        return cell.name[len("$driver$") :]
+
     return cell.name
 
 
 def output_ports(cell: CellInfo) -> tuple[str, ...]:
-    if looks_like_state_cell(cell.cell_type, cell.conns):
-        return ("Q",)
-    ports: list[str] = []
-    for port in COMMON_OUTPUT_PORTS:
-        if port in cell.conns:
-            ports.append(port)
-    if ports:
-        return tuple(ports)
-    return ()
+    return tuple(port for port in cell_output_ports(cell.cell_type) if port in cell.conns)
 
 
 def build_graph(
@@ -60,17 +54,20 @@ def build_graph(
             )
 
     for cell in cells.values():
-        if looks_like_state_cell(cell.cell_type, cell.conns):
-            reg_name = infer_reg_name(cell)
+        state_ports = cell_state_ports(cell.cell_type)
+        if state_ports is not None and is_state_cell(cell.cell_type, cell.conns):
+            q_port, d_port = state_ports
+            reg_name = infer_reg_name(cell, q_port)
             reg = RegInfo(
                 name=reg_name,
                 cell_name=cell.name,
                 cell_type=cell.cell_type,
-                q_sig=cell.conns["Q"],
-                d_sig=cell.conns["D"],
-                width=cell.conns["Q"].width,
+                q_sig=cell.conns[q_port],
+                d_sig=cell.conns[d_port],
+                width=cell.conns[q_port].width,
             )
             regs.append(reg)
+            assert(len(reg.q_sig.chunks) == 1)
             for chunk in reg.q_sig.chunks:
                 if not isinstance(chunk, WireChunk):
                     continue
@@ -83,7 +80,7 @@ def build_graph(
 
         for port_name in output_ports(cell):
             if port_name not in cell.conns:
-                continue
+                raise AssertionError(f"Incomplete cell connection: cell {cell.name} port {port_name}")
             for dest, source in iter_dest_port_pairs(cell.conns[port_name], cell.name, port_name):
                 drivers[dest.name].append(DriverSegment(dest.offset, dest.width, source))
 
@@ -95,9 +92,9 @@ def build_graph(
         except ValueError:
             continue
 
-    for name, entries in drivers.items():
+    for _, entries in drivers.items():
         entries.sort(key=lambda entry: (entry.dest_offset, entry.width))
-    for name, entries in boundaries.items():
+    for _, entries in boundaries.items():
         entries.sort(key=lambda entry: (entry.start, entry.width))
 
     return drivers, boundaries, regs
@@ -134,19 +131,7 @@ class ConeExtractor:
         logger.log(f"{reg_name}: expanding next-state cone")
 
     def finish_reg(self) -> list[str]:
-        self._maybe_report(force=True)
         return sorted(self.current_boundary_vars)
-
-    def _maybe_report(self, force: bool = False) -> None:
-        now = time.monotonic()
-        if not force and now - self.last_progress_time < PROGRESS_INTERVAL_SEC:
-            return
-        self.last_progress_time = now
-        logger.log(
-            f"{self.current_reg_name}: expanded {self.expanded_slice_count} slices, "
-            f"built {self.built_cell_expr_count} cell exprs, "
-            f"slice_cache={len(self.slice_cache)}, cell_cache={len(self.cell_cache)}"
-        )
 
     def expand_sigspec(self, sig: SigSpec) -> Expr:
         if sig.width == 0:
@@ -186,7 +171,6 @@ class ConeExtractor:
             expr = concat_expr(list(reversed(parts_lsb)))
         self.active_slices.remove(key)
         self.expanded_slice_count += 1
-        self._maybe_report()
         self.slice_cache[key] = expr
         return expr
 
@@ -247,12 +231,12 @@ class ConeExtractor:
         if port_name not in cell.conns:
             raise KeyError(f"cell {cell.name} has no port {port_name}")
         self.built_cell_expr_count += 1
-        self._maybe_report()
         y_width = cell.conns[port_name].width
         cell_type = cell.cell_type
-        if cell_type in UNARY_OPS:
+        operator = cell_expr_operator(cell_type)
+        if operator is not None and operator[0] == 1:
             return unary_expr(cell_type, self.expand_sigspec(cell.conns["A"]), y_width)
-        if cell_type in BINARY_OPS:
+        if operator is not None and operator[0] == 2:
             return binary_expr(cell_type, self.expand_sigspec(cell.conns["A"]), self.expand_sigspec(cell.conns["B"]), y_width)
         if cell_type == "$mux":
             return mux_expr(
@@ -274,8 +258,9 @@ class ConeExtractor:
         if cell_type == "$concat":
             return concat_expr([self.expand_sigspec(cell.conns["B"]), self.expand_sigspec(cell.conns["A"])])
         args: list[Expr] = []
+        output_port_names = set(cell_output_ports(cell_type))
         for port, sig in sorted(cell.conns.items()):
-            if port == port_name:
+            if port == port_name or port in output_port_names:
                 continue
             args.append(self.expand_sigspec(sig))
         return Op(cell_type, tuple(args), y_width)

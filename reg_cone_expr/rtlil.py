@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Iterable
 
-from .config import PARSE_PROGRESS_LINES, REG_CELL_HINTS
+from .config import cell_port_signed, cell_port_width, cell_state_ports
 from .logger import logger
 
 
@@ -12,12 +12,12 @@ def canonical_id(name: str) -> str:
     return name[1:] if name.startswith("\\") else name
 
 
-def looks_like_state_cell(cell_type: str, conns: dict[str, "SigSpec"]) -> bool:
-    if "Q" not in conns or "D" not in conns:
+def is_state_cell(cell_type: str, conns: dict[str, "SigSpec"]) -> bool:
+    ports = cell_state_ports(cell_type)
+    if ports is None:
         return False
-    if cell_type in REG_CELL_HINTS:
-        return True
-    return "ff" in cell_type or "latch" in cell_type
+    q_port, d_port = ports
+    return q_port in conns and d_port in conns
 
 
 @dataclass(frozen=True)
@@ -257,60 +257,6 @@ def parse_wire_decl(line: str) -> WireInfo:
     return info
 
 
-def infer_cell_port_width(cell: CellInfo, port_name: str) -> int | None:
-    if port_name in {"CLK", "EN", "ARST", "ALOAD", "SRST"}:
-        return 1
-
-    if port_name in {"D", "Q", "AD"} and "WIDTH" in cell.params:
-        return int(cell.params["WIDTH"])
-
-    if f"{port_name}_WIDTH" in cell.params:
-        return int(cell.params[f"{port_name}_WIDTH"])
-
-    if cell.cell_type == "$mux":
-        if port_name in {"A", "B", "Y"}:
-            return int(cell.params["WIDTH"])
-        if port_name == "S" :
-            return 1
-
-    if cell.cell_type == "$pmux":
-        if port_name == "B":
-            return int(cell.params["WIDTH"]) * int(cell.params["S_WIDTH"])
-        if port_name in {"A", "Y"}:
-            return int(cell.params["WIDTH"])
-        if port_name == "S":
-            return int(cell.params["S_WIDTH"])
-
-    if cell.cell_type == "$bwmux":
-        if port_name in {"A", "B", "Y", "S"}:
-            return int(cell.params["WIDTH"])
-
-    if cell.cell_type == "$memrd_v2":
-        if port_name == "DATA":
-            return int(cell.params["WIDTH"])
-        if port_name == "ADDR":
-            return int(cell.params["ABITS"])
-
-    if port_name == "Y":
-        if "WIDTH" in cell.params:
-            return int(cell.params["WIDTH"])
-        if "Y_WIDTH" in cell.params:
-            return int(cell.params["Y_WIDTH"])
-        return None
-
-    if port_name in {"A", "B"}:
-        if "WIDTH" in cell.params:
-            return int(cell.params["WIDTH"])
-        return None
-
-    return None
-
-
-def is_signed_port(cell: CellInfo, port_name: str) -> bool:
-    signed = cell.params.get(f"{port_name}_SIGNED")
-    return signed == "1"
-
-
 def normalize_const_width(sig: SigSpec, expected_width: int, signed: bool) -> SigSpec:
     bits = sig.const_bits()
     if len(bits) == expected_width:
@@ -350,8 +296,8 @@ def parse_rtlil_dump(
                     continue
                 if line.startswith("connect "):
                     port_name = canonical_id(line.split()[1])
-                    expected_width = infer_cell_port_width(current_cell, port_name)
-                    signed = is_signed_port(current_cell, port_name)
+                    expected_width = cell_port_width(current_cell.cell_type, current_cell.params, port_name)
+                    signed = cell_port_signed(current_cell.cell_type, current_cell.params, port_name)
                     port_name, sig = parse_cell_connect_line(
                         line[len("connect "):],
                         wires,
